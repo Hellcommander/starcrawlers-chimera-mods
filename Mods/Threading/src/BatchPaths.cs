@@ -54,6 +54,9 @@ namespace Threading
             public bool canDoor, boss, hunter;
             public int state; // 0 waiting, 1 taken
             public volatile int[] path;
+            // When no way was found: every step the search was turned back at, as pairs (from, to). Written before path.
+            // While each of them is still shut on the live map, the game's own search can reach nothing more and fails too.
+            public int[] turned;
         }
 
         private static readonly AccessTools.FieldRef<AI_Manager, List<AI>> Ais = AccessTools.FieldRefAccess<AI_Manager, List<AI>>("ais");
@@ -199,6 +202,8 @@ namespace Threading
         /// </summary>
         internal static void Tick()
         {
+            Exception failed = Interlocked.Exchange(ref firstFailure, null);
+            if (failed != null) ThreadingPlugin.Log?.Warn("an enemy path failed; the game paths it itself (logged once): " + failed);
             if (!Api.EventBusOn || !Api.SimultaneousTurns || AI_Manager.instance == null)
             {
                 reading = null;
@@ -238,11 +243,27 @@ namespace Threading
             foreach (Job j in chunk) if (j.phase == Volatile.Read(ref phase)) Take(j);
         });
 
+        private static int failures;
+        private static Exception firstFailure; // kept for Tick: the log is written from the main thread
+
+        /// <summary>
+        /// A worker, or the main thread inside the game's FindPath. A throw here used to escape into the enemy's turn (main
+        /// thread) or leave the job taken with no path, which made its enemy wait out the whole spin (worker). Now it's an
+        /// empty path, which the game answers itself.
+        /// </summary>
         private static void Take(Job j)
         {
             if (Interlocked.CompareExchange(ref j.state, 1, 0) != 0) return;
-            j.path = Solve(j);
-            Interlocked.Increment(ref Solved);
+            try
+            {
+                j.path = Solve(j);
+                Interlocked.Increment(ref Solved);
+            }
+            catch (Exception e)
+            {
+                j.path = new int[0];
+                if (Interlocked.Increment(ref failures) == 1) Volatile.Write(ref firstFailure, e);
+            }
         }
 
         // ---- the search
@@ -251,7 +272,7 @@ namespace Threading
         {
             public int[] g, f, parent, seen, closed, open, available;
             public int stamp;
-            public List<int> list = new List<int>(64);
+            public List<int> list = new List<int>(64), turned = new List<int>(64);
             public Scratch(int n) { g = new int[n]; f = new int[n]; parent = new int[n]; seen = new int[n]; closed = new int[n]; open = new int[n]; available = new int[n]; }
         }
 
@@ -300,8 +321,9 @@ namespace Threading
             int stamp = ++s.stamp;
             if (!Allow(j, s, stamp)) return new int[0];
 
-            List<int> open = s.list;
+            List<int> open = s.list, turned = s.turned;
             open.Clear();
+            turned.Clear();
             open.Add(j.start);
             s.open[j.start] = stamp;
             s.g[j.start] = 0;
@@ -318,8 +340,13 @@ namespace Threading
                 for (int k = l.linkStart[cur]; k < l.linkStart[cur + 1]; k++)
                 {
                     int to = l.links[k];
-                    if (to < 0 || s.available[to] != stamp) continue;
-                    if (m.blocked[to] || (m.doorShut[to] && !j.canDoor) || m.edgeBlocked[k]) continue;
+                    if (to < 0) continue;
+                    if (s.available[to] != stamp || m.blocked[to] || (m.doorShut[to] && !j.canDoor) || m.edgeBlocked[k])
+                    {
+                        turned.Add(cur);
+                        turned.Add(to);
+                        continue;
+                    }
                     if (to == j.target) { Record(l, s, cur, to, j.target, stamp); found = true; break; }
                     if (s.closed[to] == stamp) continue;
                     if (s.open[to] != stamp)
@@ -332,7 +359,11 @@ namespace Threading
                 }
                 if (open.Count == 0) break;
             }
-            if (s.seen[j.target] != stamp) return new int[0];
+            if (s.seen[j.target] != stamp)
+            {
+                j.turned = turned.ToArray();
+                return new int[0];
+            }
             int steps = 0;
             for (int n = j.target; n != j.start && s.seen[n] == stamp; n = s.parent[n]) steps++;
             var path = new int[steps];
@@ -360,6 +391,33 @@ namespace Threading
             }
         }
 
+        /// <summary>A tile swapped in place: the layout holds the old one and its links, so it's read again on next use.</summary>
+        [HarmonyPatch(typeof(Room), nameof(Room.ReplaceNavNode))]
+        private static class Patch_TileSwapped
+        {
+            private static void Postfix() => layout = null;
+        }
+
+        /// <summary>
+        /// Main thread. True when every step the failed search was turned back at is still shut, by the game's own test for a
+        /// step. Whatever the live search can reach is then inside what the copy reached, so it finds no path either, and its
+        /// slowest case (a search that runs out of tiles) is skipped.
+        /// </summary>
+        private static bool StillShut(Job j, Layout l, List<NavNode> availableNodes, AI ai)
+        {
+            int[] turned = j.turned;
+            if (turned == null) return false; // the search never ran, or threw: the game answers
+            if (turned.Length == 0) return true;
+            var open = new HashSet<NavNode>(availableNodes);
+            for (int i = 0; i < turned.Length; i += 2)
+            {
+                NavNode from = l.nodes[turned[i]], to = l.nodes[turned[i + 1]];
+                if (from == null || to == null) return false; // a tile swapped out since the copy
+                if (open.Contains(to) && !to.CheckBlockedMovement_Enter(from, ai)) return false;
+            }
+            return true;
+        }
+
         [HarmonyPatch(typeof(Pathfinder), nameof(Pathfinder.FindPath))]
         private static class Patch_FindPath
         {
@@ -379,14 +437,28 @@ namespace Threading
                     while ((path = j.path) == null && clock.Elapsed.TotalMilliseconds < SpinMs) Thread.SpinWait(50);
                 }
                 if (path == null) { Misses++; return true; }
-
-                if (path.Length > 0)
+                if (path.Length == 0)
                 {
-                    NavNode step = l.nodes[path[0]];
-                    if (step == null || !availableNodes.Contains(step) || step.CheckBlockedMovement_Enter(from, ____ai)) { Misses++; return true; }
+                    // no way through on the copied map: what blocked it (an ally since moved, a door since opened) may be gone, and
+                    // the copy is up to eight frames old in simultaneous turns. If any step that turned the search back has
+                    // opened, the game looks on the live map; if none has, its search would end where this one did, with no path.
+                    if (!StillShut(j, l, availableNodes, ____ai)) { Misses++; return true; }
+                    var none = new List<NavNode>();
+                    ____ai.DEBUG_SetPath(none);
+                    __result = none;
+                    Hits++;
+                    return false;
                 }
+
+                NavNode step = l.nodes[path[0]];
+                if (step == null || !availableNodes.Contains(step) || step.CheckBlockedMovement_Enter(from, ____ai)) { Misses++; return true; }
                 var result = new List<NavNode>(path.Length);
-                foreach (int n in path) result.Add(l.nodes[n]);
+                foreach (int n in path)
+                {
+                    NavNode node = l.nodes[n];
+                    if (node == null) { Misses++; return true; } // a tile swapped out since the copy: never hand the game a destroyed one
+                    result.Add(node);
+                }
                 ____ai.DEBUG_SetPath(result);
                 __result = result;
                 Hits++;

@@ -4,6 +4,37 @@ The version is the loader's version, and every bundled mod follows it. The numbe
 release after 1.1.0 is 1.4.0, and the one after that is 1.45.0. 1.45.2 was never packed: its changes are in
 1.46.0. The release after 1.46.0 is 2.0.0. The dates are the dates of the work.
 
+## 2.2.3 (unreleased)
+
+### Fixes
+
+- **The scrap bot could stop working until the next floor.** It works out what to grind or rebuild on an event bus
+  worker. If that went wrong, or a load came while it was still deciding, the answer never came back and the bot stood
+  idle. It now hears back either way and looks again on its next beat.
+- Event bus work that a load interrupts is dropped when its answer arrives, not applied to the new floor.
+- **Asset streaming could stop for the rest of the session.** If deciding what to unload failed on a worker, or no
+  worker ever took the job, streaming waited for that answer forever. It now gives up on that sweep and tries again on
+  the next. A load in the middle of a
+  sweep could also start a second one while the first was still reading what to keep; the next sweep now waits for it.
+- **Enemies could stand still with a way open to you** (Threading). Enemy paths are worked out on a copy of the map. When
+  that copy had no way through (an ally in the doorway who has since moved), the enemy was handed no path and stood
+  still. The game now looks on the live map instead, but only when something that was in the way has opened since:
+  while it is all still shut the answer stays "no path", without the game's slow search for one. A path through a tile
+  the game has since swapped is not used either.
+- A path that failed on a worker made its enemy wait a few milliseconds for nothing, and one that failed on the main
+  thread broke into the enemy's turn. Both now leave it to the game (Threading).
+- In long fights, plugin messages and the scrap bot's answers could wait for every queued hit to land. Each now gets at
+  least one turn a frame.
+- Far-away enemies were remembered for the whole session after they were gone, a small leak that grew every floor
+  (Threading).
+
+### Modding
+
+- A plugin whose `OnLoad` throws is taken out, and now that includes its event bus subscriptions: they kept being
+  called before.
+- Unsubscribing from a topic inside a handler now also stops the rest of that delivery, and unsubscribing works from
+  any thread (the topic list is updated on the next frame).
+
 ## 2.2.2 (2026-11-07)
 
 ### Side areas

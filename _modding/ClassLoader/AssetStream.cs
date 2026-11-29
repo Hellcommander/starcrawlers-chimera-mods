@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Threading;
 using BepInEx.Configuration;
 using UnityEngine;
 using UnityEngine.UI;
@@ -74,6 +75,14 @@ namespace SCClassLoader
         private static Renderer[] scanning;
         private static int scanAt;
         private static volatile Plan answer;
+        private static volatile Exception decideError; // why the worker's plan failed; logged from Tick, on the main thread
+        // 0: no plan out. +n: plan n is waiting for a worker. -n: a worker is deciding plan n. lastUsed is that worker's
+        // alone and it reads live and keep, so a second plan waits for it. A plan no worker has taken in time is called
+        // off (+n back to 0), and a worker that gets to it later finds its number gone and leaves it.
+        private static int deciding;
+        private static int plans;
+        private static float planHanded;
+        private const float PlanGiveUpSeconds = 5f;
         private static int[] dropping;
         private static int dropAt;
         private static long dropBytes;
@@ -117,12 +126,21 @@ namespace SCClassLoader
                 lastFloor = Game.FLOOR;
                 sweepAsked = true;
             }
+            // a plan the workers never took (the lane full or stuck) used to hold streaming up for the rest of the session
+            int waitingPlan = Volatile.Read(ref deciding);
+            if (waitingPlan > 0 && Time.realtimeSinceStartup - planHanded > PlanGiveUpSeconds && Interlocked.CompareExchange(ref deciding, 0, waitingPlan) == waitingPlan)
+            {
+                Plugin.Log.LogWarning($"Asset streaming: no worker took this sweep's plan in {PlanGiveUpSeconds:0} s; the next sweep tries again.");
+                if (stage == Stage.Deciding) stage = Stage.Idle;
+            }
             try
             {
                 switch (stage)
                 {
                     case Stage.Idle:
-                        if (sweepAsked || Time.realtimeSinceStartup >= nextSweep) Begin();
+                        // a load or the setting sent the last sweep back here while its plan was still out: a worker on it
+                        // reads live and keep, which Begin rewrites, so the next sweep waits for it
+                        if ((sweepAsked || Time.realtimeSinceStartup >= nextSweep) && Volatile.Read(ref deciding) == 0) Begin();
                         else if (generation > 0 && Time.realtimeSinceStartup >= nextLook) Look();
                         break;
                     case Stage.Scan:
@@ -133,7 +151,14 @@ namespace SCClassLoader
                         break;
                     case Stage.Deciding:
                         Plan p = answer;
+                        Exception failed = decideError;
                         if (p != null) { answer = null; Decided(p); }
+                        else if (failed != null)
+                        {
+                            decideError = null;
+                            stage = Stage.Idle;
+                            Plugin.Log.LogWarning("Asset streaming: deciding failed, the next sweep tries again: " + failed);
+                        }
                         break;
                     case Stage.Unload:
                         Unload();
@@ -332,7 +357,19 @@ namespace SCClassLoader
             stage = Stage.Deciding;
             // the workers need no EventBus setting, and its pump only runs with it on, so the answer is collected in Tick
             answer = null;
-            if (!BusWorkers.Run(() => answer = Decide(entries, now, hold, least, never))) stage = Stage.Idle;
+            decideError = null;
+            int plan = ++plans;
+            planHanded = now;
+            Volatile.Write(ref deciding, plan);
+            bool handed = BusWorkers.Run(() =>
+            {
+                if (Interlocked.CompareExchange(ref deciding, -plan, plan) != plan) return; // called off while it waited
+                // a throw here used to leave the sweep in Deciding for good, and streaming stopped for the session
+                try { answer = Decide(entries, now, hold, least, never); }
+                catch (Exception e) { decideError = e; }
+                finally { Volatile.Write(ref deciding, 0); }
+            });
+            if (!handed) { Volatile.Write(ref deciding, 0); stage = Stage.Idle; }
         }
 
         /// <summary>A worker. Biggest first, so a sweep cut short has already saved the most.</summary>

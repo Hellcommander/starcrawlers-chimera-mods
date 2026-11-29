@@ -242,6 +242,7 @@ namespace SCClassLoader
         /// <summary>For tests: the thread the last pick ran on.</summary>
         internal static volatile int PickedOn;
         private static bool asking;
+        private static int asked; // the request asking waits for: an older one coming back late leaves the flag alone
 
         internal class Brain : MonoBehaviour
         {
@@ -269,7 +270,9 @@ namespace SCClassLoader
                 };
                 if (look.weapons.Length == 0 && (look.props.Length == 0 || !look.canRebuild)) return;
                 asking = true;
-                if (!BusWorkers.Run(() => Choose(look), pick => { asking = false; Act(me, pick); })) asking = false;
+                // dropped: the pick threw, or a load forgot it. Without it the bot stood idle until the next floor.
+                int mine = ++asked;
+                if (!BusWorkers.Run(() => Choose(look), pick => { if (mine == asked) asking = false; Act(me, pick); }, () => { if (mine == asked) asking = false; })) asking = false;
                 else Looks++;
             }
         }

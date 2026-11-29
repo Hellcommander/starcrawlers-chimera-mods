@@ -90,8 +90,15 @@ namespace Threading
             Sort();
         }
 
+        private static readonly List<AI> gone = new List<AI>();
+
         private static void Sort()
         {
+            // enemies destroyed since (killed and cleared, or a whole floor left behind) kept their entry, and their animator,
+            // look and flasks, for the rest of the session
+            foreach (AI ai in known.Keys) if (ai == null) gone.Add(ai);
+            foreach (AI ai in gone) known.Remove(ai);
+            gone.Clear();
             var bodies = new List<Body>();
             foreach (AI ai in Ais(AI_Manager.instance))
                 if (ai != null) bodies.Add(Of(ai));

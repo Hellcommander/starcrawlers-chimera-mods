@@ -331,7 +331,9 @@ namespace SCClassLoader
 
         // ---- messages, for plugins
 
-        private class Sub { internal PluginHost.Loaded owner; internal Action<object> run; internal bool warned; }
+        /// <summary><see cref="gone"/> is set the moment it unsubscribes: a delivery already walking the old list skips it.</summary>
+        private class Sub { internal PluginHost.Loaded owner; internal Action<object> run; internal bool warned; internal volatile bool gone; }
+        private static readonly ConcurrentQueue<KeyValuePair<string, Sub>> goneOffThread = new ConcurrentQueue<KeyValuePair<string, Sub>>();
         private static readonly Dictionary<string, List<Sub>> subs = new Dictionary<string, List<Sub>>(StringComparer.OrdinalIgnoreCase);
         private static readonly ConcurrentQueue<KeyValuePair<string, object>> queue = new ConcurrentQueue<KeyValuePair<string, object>>();
         private static readonly Stopwatch clock = new Stopwatch();
@@ -354,11 +356,32 @@ namespace SCClassLoader
             subs[topic] = new List<Sub>(list) { sub };
             return () =>
             {
-                if (!subs.TryGetValue(topic, out var now)) return;
-                var less = new List<Sub>(now);
-                less.Remove(sub);
-                subs[topic] = less;
+                sub.gone = true; // from here on it's never called, whichever thread this is
+                // the lists are the main thread's: from anywhere else the pump takes it out
+                if (Thread.CurrentThread.ManagedThreadId != mainThread && mainThread != -1) goneOffThread.Enqueue(new KeyValuePair<string, Sub>(topic, sub));
+                else Drop(topic, sub);
             };
+        }
+
+        private static void Drop(string topic, Sub sub)
+        {
+            if (!subs.TryGetValue(topic, out var now) || !now.Contains(sub)) return;
+            var less = new List<Sub>(now);
+            less.Remove(sub);
+            subs[topic] = less;
+        }
+
+        /// <summary>Main thread. A plugin taken out (its OnLoad threw) stops hearing every topic it subscribed to.</summary>
+        internal static void RemoveOwner(PluginHost.Loaded owner)
+        {
+            if (owner == null) return;
+            foreach (string topic in subs.Keys.ToList())
+            {
+                List<Sub> list = subs[topic];
+                if (!list.Exists(s => s.owner == owner)) continue;
+                foreach (Sub s in list) if (s.owner == owner) s.gone = true;
+                subs[topic] = list.FindAll(s => s.owner != owner);
+            }
         }
 
         /// <summary>Any thread. False when the bus is off or the queue is full; a full queue drops rather than grow without end.</summary>
@@ -388,7 +411,7 @@ namespace SCClassLoader
             }
             else if (gameStep != 0f && (!On || Time.smoothDeltaTime < FineFrame))
             {
-                Time.fixedDeltaTime = gameStep;
+                if (Time.fixedDeltaTime == EasedStep) Time.fixedDeltaTime = gameStep; // still ours: something else's change stays
                 gameStep = 0f;
             }
         }
@@ -401,6 +424,7 @@ namespace SCClassLoader
             UnityEngine.Debug.unityLogger.filterLogType = On ? LogType.Warning : LogType.Log;
             PaceFixedSteps();
             if (pumping) return;
+            while (goneOffThread.TryDequeue(out var g)) Drop(g.Key, g.Value);
             if (!On || Game.Game_isLoading)
             {
                 // what's waiting may name things the load has destroyed
@@ -429,7 +453,8 @@ namespace SCClassLoader
                 }
                 clock.Restart();
                 HitLane.Drain(clock, PumpBudgetMs); // the fight first, so a noisy plugin can't hold a hit back
-                while (clock.Elapsed.TotalMilliseconds < PumpBudgetMs && queue.TryDequeue(out var m))
+                // at least one a frame: a long fight's hits can take the whole budget, and plugin messages then waited for it to end
+                for (bool first = true; (first || clock.Elapsed.TotalMilliseconds < PumpBudgetMs) && queue.TryDequeue(out var m); first = false)
                 {
                     Interlocked.Decrement(ref queued);
                     Deliver(m.Key, m.Value);
@@ -444,6 +469,7 @@ namespace SCClassLoader
             if (!subs.TryGetValue(topic, out var list)) return;
             foreach (Sub s in list)
             {
+                if (s.gone) continue; // unsubscribed by an earlier handler of this same delivery
                 long began = Stopwatch.GetTimestamp();
                 try { s.run(data); }
                 catch (Exception e)

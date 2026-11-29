@@ -21,10 +21,19 @@ namespace SCClassLoader
         private const int MostQueued = 256;
         private const double StuckSeconds = 2.0;
 
+        /// <summary>An answer for the main thread. <see cref="dropped"/> runs instead of <see cref="apply"/> when the answer
+        /// was forgotten (a load came between), so a caller waiting on it always hears back one way or the other.</summary>
+        private struct Answer
+        {
+            public Action apply, dropped;
+            public int era;
+        }
+
         private static readonly ConcurrentQueue<Action> jobs = new ConcurrentQueue<Action>();
-        private static readonly ConcurrentQueue<Action> finished = new ConcurrentQueue<Action>();
+        private static readonly ConcurrentQueue<Answer> finished = new ConcurrentQueue<Answer>();
         private static readonly SemaphoreSlim wake = new SemaphoreSlim(0);
         private static int started, queued, busy;
+        private static int era; // Forget moves it on: answers to work handed over before then are dropped, not applied
         private static long lastMoved;
         private static bool wasStuck;
 
@@ -63,7 +72,7 @@ namespace SCClassLoader
                 for (int was = Volatile.Read(ref MostBusy); now > was; was = Volatile.Read(ref MostBusy))
                     if (Interlocked.CompareExchange(ref MostBusy, now, was) == was) break;
                 try { job(); }
-                catch (Exception e) { finished.Enqueue(() => Plugin.Log.LogError("Event bus worker failed: " + e)); }
+                catch (Exception e) { Report("Event bus worker failed: " + e, null); }
                 Interlocked.Decrement(ref busy);
                 Interlocked.Decrement(ref queued);
                 Interlocked.Exchange(ref lastMoved, Stopwatch.GetTimestamp());
@@ -98,29 +107,61 @@ namespace SCClassLoader
             return true;
         }
 
-        /// <summary>Main thread. <paramref name="work"/> on a worker, then <paramref name="apply"/> on the main thread from the bus's budget.</summary>
-        internal static bool Run<T>(Func<T> work, Action<T> apply)
+        /// <summary>
+        /// Main thread. <paramref name="work"/> on a worker, then <paramref name="apply"/> on the main thread from the bus's
+        /// budget. When true is returned, exactly one of the two callbacks runs later on the main thread: <paramref name="apply"/>
+        /// with the answer, or <paramref name="dropped"/> when <paramref name="work"/> threw or a load forgot the answer. A
+        /// caller that waits for its answer (a busy flag) clears it in both.
+        /// </summary>
+        internal static bool Run<T>(Func<T> work, Action<T> apply, Action dropped = null)
         {
+            int handedIn = Volatile.Read(ref era);
             return Run(() =>
             {
-                T result = work();
-                finished.Enqueue(() => apply(result));
+                T result;
+                try { result = work(); }
+                catch (Exception e)
+                {
+                    Report("Event bus worker failed: " + e, dropped);
+                    return;
+                }
+                finished.Enqueue(new Answer { apply = () => apply(result), dropped = dropped, era = handedIn });
             });
         }
 
-        internal static void Drain(Stopwatch clock, double budgetMs)
+        /// <summary>Any thread. A failure, logged from the main thread, and the caller told its answer isn't coming.</summary>
+        private static void Report(string error, Action dropped)
         {
-            while (clock.Elapsed.TotalMilliseconds < budgetMs && finished.TryDequeue(out Action apply))
+            Action both = () =>
             {
-                try { apply(); }
-                catch (Exception e) { Plugin.Log.LogError("Event bus result failed: " + e); }
-            }
+                Plugin.Log.LogError(error);
+                dropped?.Invoke();
+            };
+            finished.Enqueue(new Answer { apply = both, dropped = both, era = Volatile.Read(ref era) });
         }
 
-        /// <summary>A load has destroyed what these answers were about.</summary>
+        /// <summary>Main thread. At least one a frame, so answers still come back while the fight's hits take the whole budget.</summary>
+        internal static void Drain(Stopwatch clock, double budgetMs)
+        {
+            for (bool first = true; (first || clock.Elapsed.TotalMilliseconds < budgetMs) && finished.TryDequeue(out Answer a); first = false)
+                Settle(a.era == Volatile.Read(ref era) ? a.apply : a.dropped);
+        }
+
+        private static void Settle(Action a)
+        {
+            if (a == null) return;
+            try { a(); }
+            catch (Exception e) { Plugin.Log.LogError("Event bus result failed: " + e); }
+        }
+
+        /// <summary>
+        /// Main thread. A load has destroyed what these answers were about: none of them is applied, each caller is told
+        /// through its <c>dropped</c> instead, and answers still being worked out are dropped when they arrive.
+        /// </summary>
         internal static void Forget()
         {
-            while (finished.TryDequeue(out _)) { }
+            Interlocked.Increment(ref era);
+            while (finished.TryDequeue(out Answer a)) Settle(a.dropped);
         }
     }
 }

@@ -15,8 +15,11 @@ namespace Threading
     /// </summary>
     public class ThreadingPlugin : BreachworkPlugin
     {
+        internal static PluginLog Log;
+
         public override void OnLoad()
         {
+            Log = Context.Log;
             Api.RunEventBus();
             Context.Harmony.PatchAll(GetType().Assembly);
         }

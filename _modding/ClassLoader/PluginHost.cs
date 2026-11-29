@@ -137,6 +137,7 @@ namespace SCClassLoader
             foreach (string k in values.Where(kv => kv.Value.owner == l).Select(kv => kv.Key).ToList()) values.Remove(k);
             foreach (string k in readers.Where(kv => kv.Value.owner == l).Select(kv => kv.Key).ToList()) readers.Remove(k);
             foreach (var list in handlers.Values) list.RemoveAll(h => h.owner == l);
+            EventBus.RemoveOwner(l); // its bus topics too: they kept calling a plugin that isn't running
             foreach (Action<bool> b in l.portraitButtons) Portraits.RemoveButton(b);
             try { l.ctx.Unpatch(); }
             catch (Exception e) { Plugin.Log.LogError($"{l.pack.id}: could not undo its patches: {e.Message}"); }
