@@ -560,7 +560,7 @@ namespace SCClassLoader
             }
             // the hand's camera only draws its own layer; a held gun casts no shadow on the view
             foreach (Transform t in root.GetComponentsInChildren<Transform>(true)) t.gameObject.layer = target.layer;
-            foreach (MeshRenderer mr in root.GetComponentsInChildren<MeshRenderer>(true)) mr.shadowCastingMode = ShadowCastingMode.Off;
+            foreach (Renderer mr in root.GetComponentsInChildren<Renderer>(true)) mr.shadowCastingMode = ShadowCastingMode.Off; // rigged models too
             // a bobbing or spinning model moves from its Floater's base each frame, so the fit goes there too
             var fl = root.GetComponent<Floater>();
             if (fl != null) { fl.basePos = root.localPosition; fl.baseRot = root.localRotation; fl.baseScale = root.localScale; }

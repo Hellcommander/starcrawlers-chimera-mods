@@ -222,6 +222,8 @@ namespace SCClassLoader
         private static bool Any(List<ActionSpec> acts, Func<ActionSpec, bool> what, int depth = 0) =>
             acts != null && depth <= 6 && acts.Any(a => a != null && (what(a) || Nested(a).Any(inner => Any(inner, what, depth + 1))));
 
+        internal static bool AnyAction(List<ActionSpec> acts, Func<ActionSpec, bool> what) => Any(acts, what);
+
         private static bool Holds(SkillModSpec mod, string classId, string source) =>
             mod.when == null || When.Check(mod.when, new ActionContext { caster = Player.instance, classId = classId, sourceName = source }, Player.instance);
 

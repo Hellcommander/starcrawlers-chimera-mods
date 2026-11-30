@@ -22,6 +22,7 @@ namespace SCClassLoader
             public Character target;
             public NavNode node;
             public Item item; // an item-target skill's item
+            public string aim; // what it was aimed at, as cast (a rewrite may turn an enemy skill into a floor cast)
             public int left;
         }
 
@@ -31,10 +32,10 @@ namespace SCClassLoader
         internal static bool Releasing(ModAbility a) => a != null && releasing == a;
         internal static bool Charging(ModAbility a) => charging.Any(c => c.ability == a);
 
-        internal static void Begin(ModAbility a, AbilitySpec spec, string classId, Character target, NavNode node, Item item = null)
+        internal static void Begin(ModAbility a, AbilitySpec spec, string classId, Character target, NavNode node, Item item = null, string aim = null)
         {
             charging.RemoveAll(c => c.ability == a);
-            charging.Add(new Charge { ability = a, spec = spec, classId = classId, target = target, node = node, item = item, left = Mathf.Max(1, spec.windup) });
+            charging.Add(new Charge { ability = a, spec = spec, classId = classId, target = target, node = node, item = item, aim = aim ?? spec.target, left = Mathf.Max(1, spec.windup) });
             Player p = Player.instance;
             if (!string.IsNullOrEmpty(spec.windupEffect))
                 Actions.ApplyEffect(new ActionSpec { @do = "effect", effect = spec.windupEffect, stacks = 1, turns = spec.windup + 1 }, Context(a, classId, target), p);
@@ -71,16 +72,17 @@ namespace SCClassLoader
         {
             foreach (Charge c in charging.ToList())
             {
-                if (c.ability == null || p == null || p.GetIsDead()) { charging.Remove(c); continue; }
+                if (c.ability == null) { charging.Remove(c); continue; }
+                if (p == null || p.GetIsDead()) { End(c); continue; } // its windupEffect goes with it
                 if (p.FLAG_skipTurn) { Break(c, "you are stunned"); continue; }
                 if (--c.left > 0)
                 {
                     Game.LOG($"<color=#FFD15C>{c.ability.GetDisplayName()} charges ({c.left}).</color>");
                     continue;
                 }
-                bool aimed = c.spec.target == "enemy" || c.spec.target == "ally" || c.spec.target == "pet";
+                bool aimed = c.aim == "enemy" || c.aim == "ally" || c.aim == "pet";
                 if (aimed && (c.target == null || c.target.GetIsDead() || c.target.GetMover() == null)) { Break(c, "its target is gone"); continue; }
-                if (c.spec.target == "item" && c.item == null) { Break(c, "its item is gone"); continue; }
+                if (c.aim == "item" && c.item == null) { Break(c, "its item is gone"); continue; }
                 End(c);
                 Plugin.Instance.StartCoroutine(Release(c));
             }

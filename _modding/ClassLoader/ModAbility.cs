@@ -166,7 +166,7 @@ namespace SCClassLoader
             if (t != null && t.adds.ContainsKey("melee")) range = Mathf.Min(range, 1.6f); // rewritten into a swing: it reaches the next tile
             channelSwing = channelShot = false;
             // a rewrite's "channel", or the skill's own damage written with "channel" (as written, never a rewrite's copy): the weapon really goes off
-            bool ownChannel = (rt.spec.actions ?? new List<ActionSpec>()).Any(x => x != null && x.channel && x.@do == "damage");
+            bool ownChannel = SkillMods.AnyAction(rt.spec.actions, x => x.channel && x.@do == "damage"); // inside an if or random too
             if ((t != null && t.adds.ContainsKey("channel") || ownChannel) && s.target != "self")
             {
                 // weapons have no range of their own, only a kind: a blade reaches the next tile, a gun shoots (as far
@@ -259,6 +259,7 @@ namespace SCClassLoader
             Bind();
             RefreshStats();
             if (rt == null || isPassive) return false;
+            if (WindUp.Charging(this)) return false; // recasting would restart the charge (a skill with no cooldown)
             if (caster == null) caster = Player.instance;
             _useFail = ""; // a reason from an earlier refusal mustn't outlive it
             if (rt.spec.itemCost != null && !Crafting.HasAll(Costs)) return false;
@@ -501,7 +502,7 @@ namespace SCClassLoader
             {
                 // a pet or ally is the aim too, though never a victim
                 Character aim = primary ?? (s.target == "pet" || s.target == "ally" ? (Game.TARGET_C != null ? Game.TARGET_C : target) : null);
-                WindUp.Begin(this, rt.spec, rt.classId, aim, node ?? Game.TARGET_N, ctx.item);
+                WindUp.Begin(this, rt.spec, rt.classId, aim, node ?? Game.TARGET_N, ctx.item, s.target); // a rewrite may aim it elsewhere
                 yield break;
             }
 
